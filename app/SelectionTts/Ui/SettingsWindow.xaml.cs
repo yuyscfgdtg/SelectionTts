@@ -76,6 +76,7 @@ public partial class SettingsWindow : Window
         EdgeRadio.IsChecked = !isAzure;
         RegionBox.Text = _settings.AzureRegion;
         KeyPassword.Password = Dpapi.Unprotect(_settings.AzureKeyProtected);
+        HealthSecondsBox.Text = _settings.EdgeHealthCheckSeconds.ToString();
         AutoStartCheck.IsChecked = AutoStart.IsEnabled;
     }
 
@@ -381,6 +382,19 @@ public partial class SettingsWindow : Window
             return;
         }
 
+        if (!int.TryParse(HealthSecondsBox.Text.Trim(), out var healthSeconds) ||
+            healthSeconds < AppSettings.EdgeHealthMinSeconds ||
+            healthSeconds > AppSettings.EdgeHealthMaxSeconds)
+        {
+            MessageBox.Show(
+                this,
+                $"Edge 链路复查间隔要填 {AppSettings.EdgeHealthMinSeconds}–{AppSettings.EdgeHealthMaxSeconds} 之间的整数（秒）。",
+                "设置",
+                MessageBoxButton.OK,
+                MessageBoxImage.Warning);
+            return;
+        }
+
         // 撞键要在保存前拦住：HotkeyManager 会整批拒绝，但那时配置已经写进去了
         var used = new Dictionary<HotkeyGesture, string>();
         foreach (var (actionId, gesture) in _gestures)
@@ -411,6 +425,7 @@ public partial class SettingsWindow : Window
         draft.Engine = useAzure ? "azure" : "edge";
         draft.AzureRegion = region;
         draft.AzureKeyProtected = key.Length == 0 ? "" : Dpapi.Protect(key);
+        draft.EdgeHealthCheckSeconds = healthSeconds;
 
         if (_boardSizeReset)
         {
@@ -465,6 +480,7 @@ public partial class SettingsWindow : Window
         _settings.Engine = draft.Engine;
         _settings.AzureRegion = draft.AzureRegion;
         _settings.AzureKeyProtected = draft.AzureKeyProtected;
+        _settings.EdgeHealthCheckSeconds = draft.EdgeHealthCheckSeconds;
         _settings.BoardWidth = draft.BoardWidth;
         _settings.BoardHeight = draft.BoardHeight;
         _settings.Hotkeys.Clear();

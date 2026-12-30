@@ -18,6 +18,18 @@ public sealed class AppSettings
     /// <summary>朗读板最大宽度：再宽一行会塞进太多字，反而难读。</summary>
     public const int BoardMaxWidth = 900;
 
+    /// <summary>朗读板样式：文字板 / 粒子悬浮球。</summary>
+    public const string StyleBoard = "board";
+
+    public const string StyleBall = "ball";
+
+    /// <summary>Edge 链路定时复查间隔：默认 60 秒，可自定义 10~3600 秒。</summary>
+    public const int EdgeHealthDefaultSeconds = 60;
+
+    public const int EdgeHealthMinSeconds = 10;
+
+    public const int EdgeHealthMaxSeconds = 3600;
+
     public string Voice { get; set; } = VoiceCatalog.Default;
     public string Rate { get; set; } = "+0%";
     public int MaxChars { get; set; } = 5000;
@@ -41,6 +53,12 @@ public sealed class AppSettings
 
     /// <summary>朗读板是否显示（用户点 × 隐藏后不再自动弹出）。</summary>
     public bool BoardVisible { get; set; } = true;
+
+    /// <summary>朗读板样式：board = 文字板，ball = 粒子悬浮球。</summary>
+    public string BoardStyle { get; set; } = StyleBoard;
+
+    /// <summary>Edge 链路定时复查间隔（秒）。</summary>
+    public int EdgeHealthCheckSeconds { get; set; } = EdgeHealthDefaultSeconds;
 
     /// <summary>Azure 备用引擎的区域，例如 eastasia。</summary>
     public string AzureRegion { get; set; } = "";
@@ -263,6 +281,16 @@ public static class SettingsStore
         // 只夹下限：上限取决于当前屏幕，运行时由朗读板自己按工作区算
         settings.BoardWidth = Math.Max(AppSettings.BoardMinWidth, settings.BoardWidth);
         settings.BoardHeight = Math.Max(AppSettings.BoardMinHeight, settings.BoardHeight);
+
+        if (settings.BoardStyle != AppSettings.StyleBall)
+        {
+            settings.BoardStyle = AppSettings.StyleBoard;
+        }
+
+        settings.EdgeHealthCheckSeconds = Math.Clamp(
+            settings.EdgeHealthCheckSeconds,
+            AppSettings.EdgeHealthMinSeconds,
+            AppSettings.EdgeHealthMaxSeconds);
 
         // 旧版用 -1/-1 表示"未设置"；负数坐标现在可能是合法的副屏位置
         if (settings.BoardX == -1 && settings.BoardY == -1)

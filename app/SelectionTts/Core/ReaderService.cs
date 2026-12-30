@@ -27,6 +27,7 @@ public sealed record ReadState(
     int SynthChars,
     int SynthTotal,
     bool SynthesisDone,
+    float Level,
     IReadOnlyList<Clause> Clauses)
 {
     public double Progress => CharCount <= 0
@@ -96,6 +97,12 @@ public sealed class ReaderService : IDisposable
         public CancellationTokenSource Cts { get; } = new();
 
         public CancellationToken Token => Cts.Token;
+
+        /// <summary>已经派给某个合成线程、还没回来的句子序号；多个线程不会抢同一句。</summary>
+        public HashSet<int> Busy { get; } = [];
+
+        /// <summary>连着几句彻底失败（重试也没成）。成功一句就清零。</summary>
+        public int ConsecutiveFailures { get; set; }
     }
 
     /// <summary>
@@ -310,6 +317,7 @@ public sealed class ReaderService : IDisposable
                 synthChars,
                 _text.Length,
                 done,
+                _status == ReadStatus.Playing ? _player.CurrentLevel : 0f,
                 _clauses);
         }
     }
@@ -398,10 +406,10 @@ public sealed class ReaderService : IDisposable
                 skipBytes = Math.Max(0, skipBytes);
             }
 
-            // 合成失败后点击：换一个合成批次，把还没合成的句子重新挂上就绪闸，
-            // 合成线程从点击的这句重新开始。已合成的句子保留缓存，不重复花流量；
-            // 失败过的句子（空音频）保持跳过。
-            if (_synthHalted && HasPendingLocked())
+            // 合成失败后点击，或点了还没合成好的句子：换一个合成批次从头优先合成点击处，
+            // 在途的旧请求作废（不再白占并发位），把最新点击变成最高优先级。
+            // 已合成的句子保留缓存，不重复花流量；失败过的句子（空音频）保持跳过。
+            if (HasPendingLocked() && (_synthHalted || segment.Mp3 is null))
             {
                 restart = NewSynthScopeLocked();
                 _synthHalted = false;
@@ -444,7 +452,7 @@ public sealed class ReaderService : IDisposable
         if (restart is not null)
         {
             Log.Info("合成失败后点击：从当前句子重新开始合成");
-            _ = Task.Run(() => SynthesisLoopAsync(restart, restart.Token), restart.Token);
+            LaunchSynthesis(restart);
         }
 
         _ = Task.Run(() => PlaybackLoopAsync(play, startIndex, skipBytes), play.Token);
@@ -632,16 +640,65 @@ public sealed class ReaderService : IDisposable
         Log.Info($"开始朗读 {text.Length} 字 | {plan.Count} 句 | 引擎={_options?.Engine.Name ?? _engine.Name}");
         RaiseStatus();
 
-        _ = Task.Run(() => SynthesisLoopAsync(synth, synth.Token), synth.Token);
+        LaunchSynthesis(synth);
         _ = Task.Run(() => PlaybackLoopAsync(play, 0, 0), play.Token);
     }
 
-    /// <summary>合成器：优先补 seek 目标，然后顺序往后，到结尾后回头补空洞。</summary>
-    private async Task SynthesisLoopAsync(SynthesisScope synth, CancellationToken token)
-    {
-        var watch = Stopwatch.StartNew();
-        var consecutiveFailures = 0;
+    /// <summary>
+    /// 一句一次 Edge 请求大约 1~2 秒，三路并发能把整篇合成时间压到约 1/3，
+    /// 同时在网络抖掉一句时另两句继续顶住播放缓冲，不会读到一半卡住。
+    /// </summary>
+    private const int SynthWorkerCount = 3;
 
+    /// <summary>并发下连续 3 句彻底失败（各重试过 4 次）才判定服务不可用。</summary>
+    private const int ConsecutiveFailureLimit = 3;
+
+    /// <summary>
+    /// 开一组合成线程（并发数见 <see cref="SynthWorkerCount"/>）：每句一次请求，句与句之间
+    /// 互不等待，谁先回来谁先就绪；播放侧仍按句子顺序等 Ready，所以顺序不受影响。
+    /// 全部结束后在日志里记一次总耗时。
+    /// </summary>
+    private void LaunchSynthesis(SynthesisScope synth)
+    {
+        _ = Task.Run(async () =>
+        {
+            var watch = Stopwatch.StartNew();
+            var token = synth.Token;
+            var workers = new Task[SynthWorkerCount];
+
+            for (var i = 0; i < workers.Length; i++)
+            {
+                workers[i] = Task.Run(() => SynthesisWorkerAsync(synth, token), token);
+            }
+
+            try
+            {
+                await Task.WhenAll(workers).ConfigureAwait(false);
+            }
+            catch
+            {
+                // 每个线程自己已经处理了异常，这里只等它们收尾
+            }
+
+            if (IsSynthStale(synth))
+            {
+                return;
+            }
+
+            if (synth.Token.IsCancellationRequested)
+            {
+                Log.Info("合成已取消");
+            }
+            else
+            {
+                Log.Info($"合成完成 | 全程 {watch.ElapsedMilliseconds}ms | 引擎={_options?.Engine.Name ?? _engine.Name}");
+            }
+        }, synth.Token);
+    }
+
+    /// <summary>一个合成线程：抢一句（优先 seek 目标、再顺序往后、末尾补空洞）、合成、交差。</summary>
+    private async Task SynthesisWorkerAsync(SynthesisScope synth, CancellationToken token)
+    {
         try
         {
             while (!token.IsCancellationRequested)
@@ -657,7 +714,7 @@ public sealed class ReaderService : IDisposable
                         return;
                     }
 
-                    index = TakeNextIndexLocked();
+                    index = TakeNextIndexLocked(synth);
                     if (index < 0)
                     {
                         break;
@@ -665,19 +722,30 @@ public sealed class ReaderService : IDisposable
 
                     item = _plan[index];
                     total = _plan.Count;
+                    synth.Busy.Add(index);
                 }
 
                 var synthesized = await SynthesizeWithRetryAsync(synth, index, total, item, token);
                 if (synthesized is null)
                 {
                     // 单句失败已经重试并跳过，进度照样往前走；
-                    // 但连着失败说明是网络/服务整体不可用，继续硬爬只会让进度条
+                    // 但连着几句都失败说明是网络/服务整体不可用，继续硬爬只会让进度条
                     // 一点点挪上十几分钟，不如停下来把原因说清楚。
-                    // 阈值取 2：单句失败最多已经吃掉 4 次建连（4 秒超时），
-                    // 再让第三句陪着超时，用户看到的就是"点了没反应"。
-                    if (++consecutiveFailures >= 2)
+                    bool halt;
+                    lock (_gate)
                     {
-                        Log.Warn($"连续 {consecutiveFailures} 句合成失败，停止本篇朗读");
+                        if (IsSynthStale(synth))
+                        {
+                            return;
+                        }
+
+                        synth.Busy.Remove(index);
+                        halt = ++synth.ConsecutiveFailures >= ConsecutiveFailureLimit;
+                    }
+
+                    if (halt)
+                    {
+                        Log.Warn($"连续 {ConsecutiveFailureLimit} 句合成失败，停止本篇朗读");
                         Fail(synth, new InvalidOperationException("无法连接语音服务，请检查网络后重试"));
                         return;
                     }
@@ -685,15 +753,16 @@ public sealed class ReaderService : IDisposable
                     continue;
                 }
 
-                consecutiveFailures = 0;
-
                 lock (_gate)
                 {
+                    synth.Busy.Remove(index);
+
                     if (IsSynthStale(synth))
                     {
                         return;
                     }
 
+                    synth.ConsecutiveFailures = 0;
                     item.Words = BuildWordSpans(item.Segment.Text, synthesized.Value.Boundaries);
                     item.Mp3 = synthesized.Value.Audio;
                     item.DurationSeconds = synthesized.Value.Audio.Length * 8d / 48_000d;
@@ -705,12 +774,10 @@ public sealed class ReaderService : IDisposable
                     $"合成 {index + 1}/{total} 句 | {item.Segment.Length} 字 | " +
                     $"{synthesized.Value.ElapsedMs}ms | 音频≈{item.DurationSeconds:F2}s");
             }
-
-            Log.Info($"合成完成 | 全程 {watch.ElapsedMilliseconds}ms | 引擎={_options?.Engine.Name ?? _engine.Name}");
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested)
         {
-            Log.Info("合成已取消");
+            // 换文本 / seek 重启 / 失败熔断取消整个批次：安静退出
         }
         catch (Exception ex)
         {
@@ -721,11 +788,13 @@ public sealed class ReaderService : IDisposable
         }
     }
 
-    private int TakeNextIndexLocked()
+    private int TakeNextIndexLocked(SynthesisScope synth)
     {
         var count = _plan.Count;
+        var busy = synth.Busy;
 
-        if (_jumpTarget >= 0 && _jumpTarget < count && _plan[_jumpTarget].Mp3 is null)
+        if (_jumpTarget >= 0 && _jumpTarget < count &&
+            _plan[_jumpTarget].Mp3 is null && !busy.Contains(_jumpTarget))
         {
             var jump = _jumpTarget;
             _jumpTarget = -1;
@@ -737,7 +806,7 @@ public sealed class ReaderService : IDisposable
 
         for (var i = _synthCursor; i < count; i++)
         {
-            if (_plan[i].Mp3 is null)
+            if (_plan[i].Mp3 is null && !busy.Contains(i))
             {
                 _synthCursor = i;
                 return i;
@@ -747,7 +816,7 @@ public sealed class ReaderService : IDisposable
         // 已经合成到结尾，回头补前面没合成的
         for (var i = 0; i < Math.Min(_synthCursor, count); i++)
         {
-            if (_plan[i].Mp3 is null)
+            if (_plan[i].Mp3 is null && !busy.Contains(i))
             {
                 _synthCursor = i;
                 return i;
@@ -779,7 +848,7 @@ public sealed class ReaderService : IDisposable
             Log.Warn($"第 {index + 1}/{total} 句合成失败，重试一次：{ex.Message}");
         }
 
-        await Task.Delay(600, token);
+        await Task.Delay(200, token);
 
         try
         {

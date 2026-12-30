@@ -17,6 +17,7 @@ public sealed class TrayIconManager : IDisposable
     private readonly NotifyIcon _icon;
     private readonly ToolStripMenuItem _enabledItem;
     private readonly ToolStripMenuItem _boardItem;
+    private readonly ToolStripMenuItem _styleItem;
     private readonly Dictionary<string, ToolStripMenuItem> _voiceItems = [];
     private readonly Dictionary<string, ToolStripMenuItem> _rateItems = [];
     private readonly Icon _normalIcon;
@@ -29,6 +30,7 @@ public sealed class TrayIconManager : IDisposable
     public event Action? ExitRequested;
     public event Action? ToggleWatchRequested;
     public event Action? ToggleBoardRequested;
+    public event Action? ToggleStyleRequested;
     public event Action? SettingsRequested;
 
     private string _hotkeyText = "Ctrl+Alt+R";
@@ -57,9 +59,21 @@ public sealed class TrayIconManager : IDisposable
         };
         _boardItem.Click += (_, _) => ToggleBoardRequested?.Invoke();
 
+        _styleItem = new ToolStripMenuItem
+        {
+            Text = "切换朗读板样式",
+            CheckOnClick = false,
+        };
+        _styleItem.Click += (_, _) =>
+        {
+            Log.Info("托盘菜单：切换朗读板样式");
+            ToggleStyleRequested?.Invoke();
+        };
+
         var menu = new ContextMenuStrip { ShowImageMargin = false };
         menu.Items.Add(_enabledItem);
         menu.Items.Add(_boardItem);
+        menu.Items.Add(_styleItem);
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add(BuildVoiceMenu());
         menu.Items.Add(BuildRateMenu());
@@ -99,7 +113,14 @@ public sealed class TrayIconManager : IDisposable
         };
 
         UpdateEnabledText();
+        SetBoardStyle(settings.BoardStyle);
     }
+
+    /// <summary>托盘菜单上的样式文案带上当前样式，点一下就在两种样式间切换。</summary>
+    public void SetBoardStyle(string style) =>
+        _styleItem.Text = style == AppSettings.StyleBall
+            ? "切换朗读板样式（当前：粒子悬浮球）"
+            : "切换朗读板样式（当前：文字板）";
 
     public void Notify(string message) =>
         _icon.ShowBalloonTip(2000, "剪贴板朗读", message, ToolTipIcon.None);

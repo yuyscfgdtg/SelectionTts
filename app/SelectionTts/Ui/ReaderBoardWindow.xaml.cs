@@ -5,6 +5,7 @@ using System.Windows.Documents;
 using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
+using System.Windows.Media.Effects;
 using System.Windows.Threading;
 using SelectionTts.Core;
 using Brush = System.Windows.Media.Brush;
@@ -63,6 +64,36 @@ public partial class ReaderBoardWindow : Window
     private const int HTBOTTOM = 15;
     private const int HTBOTTOMLEFT = 16;
     private const int HTBOTTOMRIGHT = 17;
+
+    /// <summary>粒子球样式固定用这个窗口尺寸：上面球、下面一行字幕。</summary>
+    private const double BallModeWidth = 420;
+
+    private const double BallModeHeight = 380;
+
+    private static readonly Brush BoardBackground =
+        Freeze(new SolidColorBrush(Color.FromArgb(0xFA, 0x18, 0x1B, 0x1F)));
+
+    private static readonly Brush BoardBorderBrush =
+        Freeze(new SolidColorBrush(Color.FromArgb(0x2E, 0xFF, 0xFF, 0xFF)));
+
+    private static readonly Brush SubtitleNormal = Freeze(new SolidColorBrush(Color.FromRgb(0xF9, 0xFA, 0xFB)));
+    private static readonly Brush SubtitleDim = Freeze(new SolidColorBrush(Color.FromRgb(0x9C, 0xA3, 0xAF)));
+    private static readonly Brush SubtitlePaused = Freeze(new SolidColorBrush(Color.FromRgb(0xF5, 0xA5, 0x24)));
+    private static readonly Brush SubtitleFailed = Freeze(new SolidColorBrush(Color.FromRgb(0xEF, 0x44, 0x44)));
+
+    private static readonly char[] SubtitleEdgeTrim =
+    [
+        ' ', '\t', '\u3000', '，', '。', '！', '？', '；', '：', '、', ',', '.', '!', '?', ';', ':', '～', '~', '—',
+        '“', '”', '‘', '’', '"', '\'', '（', '）', '(', ')', '【', '】', '[', ']', '《', '》', '〈', '〉', '「', '」', '『', '』',
+    ];
+
+    private readonly DropShadowEffect _boardShadow = new()
+    {
+        BlurRadius = 18,
+        ShadowDepth = 3,
+        Opacity = 0.45,
+        Color = Colors.Black,
+    };
 
     private static readonly Brush ActiveBackground =
         Freeze(new SolidColorBrush(Color.FromArgb(0x3A, 0x3D, 0xDC, 0x84)));
@@ -123,6 +154,14 @@ public partial class ReaderBoardWindow : Window
     private Point _dragStartWindow;
     private bool _dragging;
 
+    private bool _ballMode;
+    private string _style = AppSettings.StyleBoard;
+    private bool _ballDragging;
+    private Point _ballDragStartScreen;
+    private Point _ballDragStartWindow;
+    private string _ballSubtitleText = "";
+    private Brush _ballSubtitleBrush = SubtitleNormal;
+
     public ReaderBoardWindow(AppSettings settings, ReaderService reader)
     {
         _settings = settings;
@@ -135,6 +174,20 @@ public partial class ReaderBoardWindow : Window
         CloseButton.Click += (_, _) => HideBoard();
         PauseButton.Click += (_, _) => TogglePauseRequested?.Invoke();
         StopButton.Click += (_, _) => ToggleMaster?.Invoke();
+        StyleButton.Click += (_, _) => ToggleStyle();
+
+        // 粒子球样式：左键拖动球/字幕挪位置，右键切回文字板
+        BallPanel.MouseLeftButtonDown += OnBallMouseDown;
+        BallPanel.MouseMove += OnBallMouseMove;
+        BallPanel.MouseLeftButtonUp += OnBallMouseUp;
+        BallPanel.MouseRightButtonUp += (_, e) =>
+        {
+            if (_ballMode)
+            {
+                e.Handled = true;
+                SetStyle(AppSettings.StyleBoard);
+            }
+        };
 
         Header.MouseLeftButtonDown += OnHeaderMouseDown;
         Header.MouseMove += OnHeaderMouseMove;
@@ -174,6 +227,12 @@ public partial class ReaderBoardWindow : Window
             _persistTimer.Stop();
             PersistSizeIfChanged();
         };
+
+        // 上次退出时是粒子球：启动直接按球显示
+        if (_settings.BoardStyle == AppSettings.StyleBall)
+        {
+            ApplyStyle(AppSettings.StyleBall, persist: false);
+        }
     }
 
     /// <summary>板子上的"停止/启动"就是软件总开关，由 App 接到 SetWatching。</summary>
@@ -181,6 +240,106 @@ public partial class ReaderBoardWindow : Window
 
     /// <summary>板子上的"暂停/继续"，和暂停热键共用 App 里的同一个入口。</summary>
     public event Action? TogglePauseRequested;
+
+    /// <summary>样式切换后通知外部（托盘菜单文案）。</summary>
+    public event Action<string>? StyleChanged;
+
+    /// <summary>当前样式：board = 文字板，ball = 粒子悬浮球。</summary>
+    public string CurrentStyle => _style;
+
+    /// <summary>文字板上的按钮和托盘菜单共用：两种样式来回切。</summary>
+    public void ToggleStyle() =>
+        SetStyle(_ballMode ? AppSettings.StyleBoard : AppSettings.StyleBall);
+
+    public void SetStyle(string style)
+    {
+        var target = style == AppSettings.StyleBall ? AppSettings.StyleBall : AppSettings.StyleBoard;
+        if (target == _style && (target == AppSettings.StyleBall) == _ballMode)
+        {
+            return;
+        }
+
+        ApplyStyle(target, persist: true);
+    }
+
+    private void ApplyStyle(string style, bool persist)
+    {
+        var ball = style == AppSettings.StyleBall;
+        var changed = ball != _ballMode;
+
+        _style = ball ? AppSettings.StyleBall : AppSettings.StyleBoard;
+
+        if (changed)
+        {
+            if (ball)
+            {
+                _persistTimer.Stop();
+                _ballMode = true;
+
+                ResizeMode = ResizeMode.NoResize;
+                BoardPanel.Visibility = Visibility.Collapsed;
+                BallPanel.Visibility = Visibility.Visible;
+
+                // 背景完全透明：去掉底板、边框、阴影，只留球和字幕
+                Root.Background = Brushes.Transparent;
+                Root.BorderBrush = Brushes.Transparent;
+                Root.BorderThickness = new Thickness(0);
+                Root.CornerRadius = new CornerRadius(0);
+                Root.Effect = null;
+
+                MinWidth = 0;
+                MinHeight = 0;
+                MaxWidth = double.PositiveInfinity;
+                MaxHeight = double.PositiveInfinity;
+                Width = BallModeWidth;
+                Height = BallModeHeight;
+                ClampToVirtualScreen();
+                ResetBallSubtitle();
+            }
+            else
+            {
+                _ballMode = false;
+                BallView.SetLevel(0);
+
+                ResizeMode = ResizeMode.CanResize;
+                BoardPanel.Visibility = Visibility.Visible;
+                BallPanel.Visibility = Visibility.Collapsed;
+
+                Root.Background = BoardBackground;
+                Root.BorderBrush = BoardBorderBrush;
+                Root.BorderThickness = new Thickness(1);
+                Root.CornerRadius = new CornerRadius(10);
+                Root.Effect = _boardShadow;
+
+                MinWidth = AppSettings.BoardMinWidth;
+                MinHeight = AppSettings.BoardMinHeight;
+                ApplyStoredSize();
+                ClampToVirtualScreen();
+
+                _renderedScale = -1;
+                if (IsVisible)
+                {
+                    UpdateLayout();
+                    RelayoutIfNeeded();
+                }
+            }
+        }
+
+        if (persist)
+        {
+            _settings.BoardStyle = _style;
+            _ = SettingsStore.Save(_settings);
+            Log.Info($"朗读板样式：{(_ballMode ? "粒子悬浮球" : "文字板")}");
+        }
+
+        StyleChanged?.Invoke(_style);
+
+        if (IsVisible)
+        {
+            UpdateLayout();
+            Render();
+        }
+    }
 
     public void SetEnabled(bool enabled)
     {
@@ -201,6 +360,12 @@ public partial class ReaderBoardWindow : Window
     /// </summary>
     public void ApplySavedSize()
     {
+        // 球模式用固定尺寸，文字板尺寸等切回去时再套
+        if (_ballMode)
+        {
+            return;
+        }
+
         ApplyStoredSize();
         ClampToVirtualScreen();
 
@@ -238,6 +403,12 @@ public partial class ReaderBoardWindow : Window
 
     private void OnWindowSizeChanged(object sender, SizeChangedEventArgs e)
     {
+        // 球模式的尺寸固定，不写回文字板的尺寸配置
+        if (_ballMode)
+        {
+            return;
+        }
+
         // 只拖高度时不需要重新折行，但尺寸要照样记住
         _persistTimer.Stop();
         _persistTimer.Start();
@@ -250,6 +421,11 @@ public partial class ReaderBoardWindow : Window
 
     private void PersistSizeIfChanged()
     {
+        if (_ballMode)
+        {
+            return;
+        }
+
         var width = (int)Math.Round(Width);
         var height = (int)Math.Round(Height);
 
@@ -333,6 +509,12 @@ public partial class ReaderBoardWindow : Window
             return IntPtr.Zero;
         }
 
+        // 粒子球没有边框可拖缩放：不做边缘命中，正常当客户区处理
+        if (_ballMode)
+        {
+            return IntPtr.Zero;
+        }
+
         // lParam 低字是 x、高字是 y（屏幕坐标，多显示器可能是负数，所以要按 short 解）
         var packed = lParam.ToInt64();
         var screenX = unchecked((short)(packed & 0xFFFF));
@@ -371,6 +553,12 @@ public partial class ReaderBoardWindow : Window
 
     private void Render()
     {
+        if (_ballMode)
+        {
+            RenderBall();
+            return;
+        }
+
         if (!_enabled)
         {
             RenderDisabled();
@@ -791,6 +979,133 @@ public partial class ReaderBoardWindow : Window
         {
             firstLine.BringIntoView();
         }
+    }
+
+    /// <summary>粒子球样式每帧要刷新的东西：音频电平 + 球下方那行字幕。</summary>
+    private void RenderBall()
+    {
+        if (!_enabled)
+        {
+            BallView.SetLevel(0);
+            SetBallSubtitle("已关闭", SubtitleDim);
+            return;
+        }
+
+        var state = _reader.GetState();
+
+        if (state.CharCount == 0)
+        {
+            BallView.SetLevel(0);
+            SetBallSubtitle("复制文本后自动朗读", SubtitleDim);
+            return;
+        }
+
+        BallView.SetLevel(state.Level);
+
+        var clauses = state.Clauses;
+        var index = ClauseMap.IndexOf(clauses, state.CharIndex);
+        if (index < 0 || index >= clauses.Count)
+        {
+            SetBallSubtitle("", SubtitleDim);
+            return;
+        }
+
+        var clause = clauses[index];
+        var text = state.Text.Substring(clause.Start, clause.Length)
+            .Replace('\r', ' ').Replace('\n', ' ').Trim();
+        // 句尾/句首的标点会让居中字幕看起来偏左（标点占位但字形偏在一侧），
+        // 悬浮球只有一行字幕，直接把两端标点去掉再居中。
+        text = TrimSubtitlePunctuation(text);
+
+        // 子句偏长时取一个跟着朗读位置滑动的窗口，读到哪里就显示到哪里
+        const int WindowChars = 24;
+        if (text.Length > WindowChars)
+        {
+            var offset = Math.Clamp(state.CharIndex - clause.Start, 0, text.Length - 1);
+            var start = Math.Clamp(offset - WindowChars / 2, 0, text.Length - WindowChars);
+            var piece = text.Substring(start, WindowChars);
+            text = (start > 0 ? "…" : "") + piece + (start + WindowChars < text.Length ? "…" : "");
+        }
+
+        var brush = state.Status switch
+        {
+            ReadStatus.Paused => SubtitlePaused,
+            ReadStatus.Failed => SubtitleFailed,
+            ReadStatus.Preparing => SubtitleDim,
+            _ => SubtitleNormal,
+        };
+
+        SetBallSubtitle(text, brush);
+    }
+
+    /// <summary>去掉字幕两端的标点：居中显示时标点会让字形整体偏向一侧。</summary>
+    private static string TrimSubtitlePunctuation(string text)
+    {
+        var trimmed = text.Trim(SubtitleEdgeTrim);
+        return trimmed.Length == 0 ? text : trimmed;
+    }
+
+    private void ResetBallSubtitle()
+    {
+        _ballSubtitleText = "\u0000";
+        _ballSubtitleBrush = null!;
+    }
+
+    private void SetBallSubtitle(string text, Brush brush)
+    {
+        if (_ballSubtitleText != text)
+        {
+            _ballSubtitleText = text;
+            BallSubtitle.Text = text;
+        }
+
+        if (!ReferenceEquals(_ballSubtitleBrush, brush))
+        {
+            _ballSubtitleBrush = brush;
+            BallSubtitle.Foreground = brush;
+        }
+    }
+
+    private void OnBallMouseDown(object sender, MouseButtonEventArgs e)
+    {
+        if (!_ballMode || e.ChangedButton != MouseButton.Left)
+        {
+            return;
+        }
+
+        _ballDragging = true;
+        _ballDragStartScreen = PointToScreen(e.GetPosition(this));
+        _ballDragStartWindow = new Point(Left, Top);
+        BallPanel.CaptureMouse();
+        e.Handled = true;
+    }
+
+    private void OnBallMouseMove(object sender, MouseEventArgs e)
+    {
+        if (!_ballDragging)
+        {
+            return;
+        }
+
+        var current = PointToScreen(e.GetPosition(this));
+        var dpi = VisualTreeHelper.GetDpi(this);
+        Left = _ballDragStartWindow.X + (current.X - _ballDragStartScreen.X) / dpi.DpiScaleX;
+        Top = _ballDragStartWindow.Y + (current.Y - _ballDragStartScreen.Y) / dpi.DpiScaleY;
+    }
+
+    private void OnBallMouseUp(object sender, MouseButtonEventArgs e)
+    {
+        if (!_ballDragging)
+        {
+            return;
+        }
+
+        _ballDragging = false;
+        BallPanel.ReleaseMouseCapture();
+
+        _settings.BoardX = (int)Math.Round(Left);
+        _settings.BoardY = (int)Math.Round(Top);
+        _ = SettingsStore.Save(_settings);
     }
 
     private void OnHeaderMouseDown(object sender, MouseButtonEventArgs e)

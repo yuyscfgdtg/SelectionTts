@@ -33,4 +33,10 @@ public interface IAudioPlayer : IDisposable
     double PositionSeconds { get; }
 
     bool IsDrained { get; }
+
+    /// <summary>
+    /// 当前播放位置的音频电平（0..1，按 20ms 一块的 RMS 归一化）。
+    /// 粒子悬浮球靠它做振动；没在放音（暂停/空闲）时返回 0。
+    /// </summary>
+    float CurrentLevel { get; }
 }

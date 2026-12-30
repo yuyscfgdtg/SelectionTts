@@ -46,6 +46,21 @@
 
         <Separator Margin="0,18,0,14"/>
 
+        <TextBlock Text="Edge 链路" FontSize="14" FontWeight="SemiBold"/>
+        <Grid Margin="0,8,0,0">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="Auto"/>
+                <ColumnDefinition Width="Auto"/>
+            </Grid.ColumnDefinitions>
+            <TextBlock Grid.Column="0" Text="定时复查间隔（秒）" VerticalAlignment="Center" Margin="0,0,10,0"/>
+            <TextBox Grid.Column="1" x:Name="HealthSecondsBox" Width="72" Height="26"
+                     VerticalContentAlignment="Center" ToolTip="10–3600 秒，默认 60"/>
+        </Grid>
+        <TextBlock Margin="0,4,0,0" Foreground="#6B7280" TextWrapping="Wrap"
+                   Text="默认 60 秒（可填 10–3600）。链路正常保持连接不重连；复查发现断开时自动重连；朗读中途掉线也会立即重连。"/>
+
+        <Separator Margin="0,18,0,14"/>
+
         <TextBlock Text="快捷键" FontSize="14" FontWeight="SemiBold"/>
         <StackPanel x:Name="HotkeyRows" Margin="0,8,0,0"/>
         <TextBlock Margin="0,2,0,0" Foreground="#6B7280" TextWrapping="Wrap"

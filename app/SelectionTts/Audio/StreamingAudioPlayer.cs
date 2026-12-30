@@ -20,7 +20,13 @@ public sealed class StreamingAudioPlayer : IAudioPlayer
     public const int Channels = 1;
     public const int DefaultBytesPerSecond = SampleRate * Channels * 2;
 
+    private const int LevelBlockSamples = 480; // 20ms @ 24kHz
+    private const int LevelBlockBytes = LevelBlockSamples * 2;
+
     private readonly object _gate = new();
+    private readonly List<float> _envelope = [];
+    private double _envelopeSum;
+    private int _envelopeCount;
     private WaveOutEvent? _output;
     private BufferedWaveProvider? _buffer;
     private int _session;
@@ -88,6 +94,9 @@ public sealed class StreamingAudioPlayer : IAudioPlayer
                 _writtenBytes = 0;
                 _feederDone = false;
                 _paused = false;
+                _envelope.Clear();
+                _envelopeSum = 0;
+                _envelopeCount = 0;
             }
 
             output.Play();
@@ -179,6 +188,7 @@ public sealed class StreamingAudioPlayer : IAudioPlayer
                 {
                     var count = Math.Min(free, pcm.Length - offset);
                     _buffer.AddSamples(pcm, offset, count);
+                    AccumulateLevelLocked(pcm, offset, count);
                     _writtenBytes += count;
                     offset += count;
                     wrote = true;
@@ -200,6 +210,61 @@ public sealed class StreamingAudioPlayer : IAudioPlayer
             if (sessionId == _session)
             {
                 _feederDone = true;
+            }
+        }
+    }
+
+    /// <summary>
+    /// 把刚写进缓冲的 PCM 按 20ms 一块算 RMS 存进电平包络，供 <see cref="CurrentLevel"/> 按播放位置取用。
+    /// 必须和 _writtenBytes 一样只在 _gate 内调用，保证块边界和会话字节流对齐。
+    /// </summary>
+    private void AccumulateLevelLocked(byte[] pcm, int offset, int count)
+    {
+        var end = Math.Min(offset + count, pcm.Length) & ~1;
+        var i = offset & ~1;
+
+        while (i + 1 < end)
+        {
+            var sample = (short)(pcm[i] | (pcm[i + 1] << 8)) / 32768f;
+            _envelopeSum += sample * sample;
+            _envelopeCount++;
+            i += 2;
+
+            if (_envelopeCount >= LevelBlockSamples)
+            {
+                var rms = Math.Sqrt(_envelopeSum / _envelopeCount);
+                // 语音 RMS 大多落在 0.02~0.25，×4 后铺满 0..1
+                _envelope.Add((float)Math.Min(1.0, rms * 4.0));
+                _envelopeSum = 0;
+                _envelopeCount = 0;
+            }
+        }
+    }
+
+    /// <summary>当前播放位置的 RMS 电平；暂停或没在放音时返回 0。</summary>
+    public float CurrentLevel
+    {
+        get
+        {
+            lock (_gate)
+            {
+                if (_paused || _buffer is null)
+                {
+                    return 0f;
+                }
+            }
+
+            var playedBytes = PositionSeconds * BytesPerSecond;
+
+            lock (_gate)
+            {
+                if (_envelope.Count == 0)
+                {
+                    return 0f;
+                }
+
+                var index = (int)(playedBytes / LevelBlockBytes);
+                return _envelope[Math.Clamp(index, 0, _envelope.Count - 1)];
             }
         }
     }
@@ -369,6 +434,9 @@ public sealed class StreamingAudioPlayer : IAudioPlayer
             _feederDone = true;
             _writtenBytes = 0;
             _paused = false;
+            _envelope.Clear();
+            _envelopeSum = 0;
+            _envelopeCount = 0;
             output = _output;
             _output = null;
         }

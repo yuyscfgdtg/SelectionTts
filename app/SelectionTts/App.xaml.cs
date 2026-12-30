@@ -16,6 +16,7 @@ public partial class App : System.Windows.Application
     private ClipboardWatcher? _watcher;
     private Ui.ReaderBoardWindow? _board;
     private AppSettings? _settings;
+    private Tts.EdgeTtsClient? _edgeClient;
     private bool _watching;
     private bool _ownsInstanceMutex;
 
@@ -116,6 +117,8 @@ public partial class App : System.Windows.Application
             _board.ToggleBoard();
             _tray.SetBoardVisible(_board.IsBoardVisible);
         };
+        _tray.ToggleStyleRequested += () => _board.ToggleStyle();
+        _board.StyleChanged += style => _tray.SetBoardStyle(style);
         _tray.SettingsRequested += OpenSettings;
 
         // 板子上的"停止/启动"就是总开关，和热键同一个入口
@@ -188,7 +191,27 @@ public partial class App : System.Windows.Application
             Log.Warn("配置为 Azure 但缺少区域或 Key，回退到 Edge");
         }
 
-        return new Tts.EdgeTtsClient();
+        return GetEdgeClient();
+    }
+
+    /// <summary>
+    /// 整个进程只用一个 Edge 客户端：连接池和定时复查都挂在它身上，
+    /// 设置页改了复查间隔后直接改这一个实例，不用重建（重建会把已连好的链路全断掉）。
+    /// </summary>
+    private Tts.EdgeTtsClient GetEdgeClient()
+    {
+        var seconds = _settings?.EdgeHealthCheckSeconds ?? AppSettings.EdgeHealthDefaultSeconds;
+
+        if (_edgeClient is null)
+        {
+            _edgeClient = new Tts.EdgeTtsClient(seconds);
+        }
+        else
+        {
+            _edgeClient.SetHealthCheckSeconds(seconds);
+        }
+
+        return _edgeClient;
     }
 
     private void ApplyHotkeys()
@@ -791,6 +814,7 @@ public partial class App : System.Windows.Application
         _watcher?.Dispose();
         _hotkeys?.Dispose();
         _reader?.Dispose();
+        _edgeClient?.Dispose();
         _board?.Close();
         _tray?.Dispose();
         Log.Info("退出");

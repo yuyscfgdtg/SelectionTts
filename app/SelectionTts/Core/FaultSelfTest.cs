@@ -354,6 +354,8 @@ internal static class FaultSelfTest
 
         public bool FeederDone { get; private set; }
 
+        public float CurrentLevel => 0f;
+
         public int CurrentSession
         {
             get
